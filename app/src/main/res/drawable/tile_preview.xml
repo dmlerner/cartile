@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tile picker preview: status lines, Lock / Unlock, Climate / Stop, Locate. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#FF000000" android:pathData="M48,0a48,48 0,1 1,0 96a48,48 0,1 1,0 -96z" />
+    <path android:fillColor="#FF66BB6A" android:pathData="M36,18h24v7h-24z" />
+    <path android:fillColor="#FFB0B0B0" android:pathData="M32,28h32v5h-32z M34,35h28v5h-28z" />
+    <path android:fillColor="#FF333B44" android:pathData="M16,45h30v13h-30z M50,45h30v13h-30z M16,61h30v13h-30z M50,61h30v13h-30z M30,77h36v10h-36z" />
+</vector>
