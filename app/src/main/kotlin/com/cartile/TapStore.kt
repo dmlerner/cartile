@@ -23,7 +23,7 @@ object TapStore {
         val p = prefs(ctx)
         val (next, tap) = TapQueue.append(pending(ctx), p.getLong(SEQ, 0L), cmd, now)
         p.edit().putString(QUEUE, TapQueue.encode(next)).putLong(SEQ, tap.seq)
-            .putLong(SENT_PREFIX + cmd.id, now).putString(LAST, cmd.id).putLong(LAST_AT, now).remove(ARMED).commit()
+            .putLong(SENT_PREFIX + cmd.id, now).putString(LAST, cmd.id).putLong(LAST_AT, now).remove(ARMED).remove(ARMED_CMD).commit()
         return tap
     }
 
@@ -63,9 +63,16 @@ object TapStore {
     @Synchronized
     fun armedAt(ctx: Context): Long = prefs(ctx).getLong(ARMED, 0L)
 
+    /** The command armed by its first tap (Unlock or Alarm), or null. */
     @Synchronized
-    fun setArmedAt(ctx: Context, at: Long) {
-        prefs(ctx).edit().apply { if (at == 0L) remove(ARMED) else putLong(ARMED, at) }.commit()
+    fun armedCmd(ctx: Context): Cmd? = prefs(ctx).getString(ARMED_CMD, null)?.let { Cmd.byId(it) }
+
+    /** Arms [cmd] at [at]; [at] 0 (or [cmd] null) disarms. */
+    @Synchronized
+    fun setArmed(ctx: Context, cmd: Cmd?, at: Long) {
+        prefs(ctx).edit().apply {
+            if (at == 0L || cmd == null) remove(ARMED).remove(ARMED_CMD) else putLong(ARMED, at).putString(ARMED_CMD, cmd.id)
+        }.commit()
     }
 
     @Synchronized
@@ -88,5 +95,6 @@ object TapStore {
     private const val LAST = "last"
     private const val LAST_AT = "last_at"
     private const val ARMED = "armed"
+    private const val ARMED_CMD = "armed_cmd"
     private const val SENT_PREFIX = "sent_"
 }

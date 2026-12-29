@@ -35,8 +35,8 @@ class LayoutRenderTest {
     private val now = 1_800_000_000_000L
     private fun state(
         locked: Boolean? = true, hvac: Boolean = false, charging: Boolean = false, zone: String = "home", open: List<String> = emptyList(),
-        ageMs: Long = 3 * 3_600_000L,
-    ) = CarState(locked, hvac, false, 70, 173, charging, false, zone, 34.052231, -118.243681, now - ageMs, null, open)
+        ageMs: Long = 3 * 3_600_000L, plugged: Boolean = true, alarmReady: Boolean = true,
+    ) = CarState(locked, hvac, false, 70, 173, charging, plugged, zone, 34.052231, -118.243681, now - ageMs, null, open, alarmReady)
 
     @Test fun lockedHome() { render("locked_home", state()) }
 
@@ -44,7 +44,13 @@ class LayoutRenderTest {
 
     @Test fun climateOn() { render("climate_on", state(hvac = true)) }
 
-    @Test fun unlockConfirm() { render("unlock_confirm", state(), armed = true) }
+    @Test fun unlockConfirm() { render("unlock_confirm", state(), armed = Cmd.UNLOCK) }
+
+    @Test fun alarmConfirm() { render("alarm_confirm", state(), armed = Cmd.ALARM) }
+
+    @Test fun charging() { render("charging", state(charging = true), last = Car.Last(Cmd.CHARGE, now - 1_000)) }
+
+    @Test fun unpluggedNoHorn() { render("unplugged_no_horn", state(plugged = false, alarmReady = false), error = "Alarm not set up in HA yet") }
 
     @Test fun sendError() { render("send_error", state(), error = "Unlock not sent: Can't reach HA") }
 
@@ -71,16 +77,20 @@ class LayoutRenderTest {
             shadowOf(Looper.getMainLooper()).idle()
             return clicks.singleOrNull() ?: "none"
         }
-        // Buttons are 100 dp wide (200 px) at k = 1; find their centres from the layout constants.
+        // Find the button centres from the layout constants (k = 1, 2 px per dp).
         val top = (CarLayout.TOP_DP + 22 + 17 + 17 + 17 + 2) * 2 // px: where the first button row starts
         val rowH = 33f * 2
         val gap = 4f * 2
         val cx = 240f
         fun rowY(r: Int) = top + r * (rowH + gap) + rowH / 2
-        assertEquals("lock", tap(cx - 104f, rowY(0)))
-        assertEquals("unlock", tap(cx + 104f, rowY(0)))
-        assertEquals("climate", tap(cx - 104f, rowY(1)))
-        assertEquals("stop", tap(cx + 104f, rowY(1)))
+        val d1 = (CarLayout.ROW1_W + 4) * 2 // px between button centres in a row
+        val d2 = (CarLayout.ROW2_W + 4) * 2
+        assertEquals("lock", tap(cx - d1, rowY(0)))
+        assertEquals("unlock", tap(cx, rowY(0)))
+        assertEquals("alarm", tap(cx + d1, rowY(0)))
+        assertEquals("climate", tap(cx - d2, rowY(1)))
+        assertEquals("stop", tap(cx, rowY(1)))
+        assertEquals("charge", tap(cx + d2, rowY(1)))
         assertEquals("none", tap(cx, rowY(2))) // Locate is a launch action, not a tile click
         assertEquals("refresh", tap(cx, 130f)) // the status area
         assertEquals("refresh", tap(20f, 240f)) // outside everything
@@ -88,7 +98,7 @@ class LayoutRenderTest {
     }
 
     private fun render(
-        name: String, state: CarState?, armed: Boolean = false, error: String? = null, last: Car.Last? = null,
+        name: String, state: CarState?, armed: Cmd? = null, error: String? = null, last: Car.Last? = null,
         screenDp: Int = 240, fontScale: Float = 1f, onClick: (String) -> Unit = {},
     ): View {
         // In an activity so the views are attached to a window: a detached view never turns a touch into a click.

@@ -1,5 +1,6 @@
 package com.cartile
 
+import com.wearcommon.*
 import android.content.Context
 import android.util.Log
 import androidx.wear.protolayout.ResourceBuilders
@@ -25,7 +26,7 @@ import org.json.JSONException
 import java.io.IOException
 
 /**
- * Tile: the car. Status on top, Lock / Unlock, Climate / Stop, Locate below. A tap redraws at once with the
+ * Tile: the car. Status on top, Lock / Unlock / Alarm, Climate / Stop / Charge, Locate below. A tap redraws at once with the
  * predicted result ("Locking…") and is queued for [SendWorker]; HA is re-read 3, 10, 30 and 60 s after a send
  * ([Reread.AFTER_SEND_MS]), since car commands take 10-60 s to show. Reading is free; nothing here wakes the car.
  */
@@ -61,21 +62,28 @@ class CarTileService : TileService() {
         }
     }
 
-    /** Applies a tap on [cmd]: arms Unlock, or stores the command for sending (unless a repeat inside 15 s). */
+    /**
+     * Applies a tap on [cmd]: refuses it if it cannot work ([Car.refuse]: Charge unplugged, Alarm not in HA), arms
+     * Unlock / Alarm, or stores the command for sending (unless a repeat inside 15 s).
+     */
     private fun tap(cmd: Cmd): View {
         val now = System.currentTimeMillis()
-        if (cmd == Cmd.UNLOCK) {
-            val (send, armed) = Confirm.onUnlockTap(TapStore.armedAt(this), now)
+        Car.refuse(cmd, cached)?.let {
+            TapStore.setArmed(this, null, 0)
+            return view(it)
+        }
+        if (cmd.needsConfirm) {
+            val (send, armed) = Confirm.onTap(cmd, TapStore.armedCmd(this), TapStore.armedAt(this), now)
             if (!send) {
-                TapStore.setArmedAt(this, armed)
+                TapStore.setArmed(this, cmd, armed)
                 scheduleRedraw(this, armed + Confirm.WINDOW_MS + 150) // reverts the button
                 return view(null)
             }
         } else {
-            TapStore.setArmedAt(this, 0)
+            TapStore.setArmed(this, null, 0)
         }
         if (Dedupe.isRepeat(TapStore.lastAccepted(this, cmd), now)) {
-            TapStore.setArmedAt(this, 0)
+            TapStore.setArmed(this, null, 0)
             Log.i(TAG, "ignored repeat ${cmd.label}")
             return view(null)
         }
@@ -110,7 +118,7 @@ class CarTileService : TileService() {
 
     /** Re-reads HA (free: HA's cache). Commands still queued stay drawn as in progress. */
     private suspend fun refresh(): View {
-        TapStore.setArmedAt(this, TapStore.armedAt(this).takeIf { Confirm.armed(it, System.currentTimeMillis()) } ?: 0)
+        if (!Confirm.armed(TapStore.armedAt(this), System.currentTimeMillis())) TapStore.setArmed(this, null, 0)
         var error = TapStore.takeError(this)
         val pending = TapStore.pending(this)
         if (pending.isNotEmpty()) {
@@ -146,7 +154,7 @@ class CarTileService : TileService() {
 
     private fun tile(view: View): TileBuilders.Tile {
         val now = System.currentTimeMillis()
-        val armed = Confirm.armed(TapStore.armedAt(this), now)
+        val armed = TapStore.armedCmd(this)?.takeIf { Confirm.armed(TapStore.armedAt(this), now) }
         return TileBuilders.Tile.Builder()
             .setResourcesVersion(RES_VERSION)
             .setFreshnessIntervalMillis(FRESHNESS_MS)
@@ -199,7 +207,7 @@ class CarTileService : TileService() {
             }
         }
 
-        /** Redraws at [at]: reverts an armed Unlock button. */
+        /** Redraws at [at]: reverts an armed Unlock / Alarm button. */
         @Synchronized
         fun scheduleRedraw(ctx: Context, at: Long) {
             revertJob?.cancel()

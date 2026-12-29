@@ -1,5 +1,6 @@
 package com.cartile
 
+import com.wearcommon.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File

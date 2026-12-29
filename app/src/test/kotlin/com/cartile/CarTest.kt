@@ -1,5 +1,6 @@
 package com.cartile
 
+import com.wearcommon.*
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,10 +18,13 @@ class CarTest {
     private fun reply(
         lock: String = "locked", hvac: String = "off", charging: String = "off", action: String = "None", opens: Map<Int, String> = emptyMap(),
         actionAt: Long? = null, zone: String = "home", battery: String = "70", synced: String = "2026-11-27T14:08:39+00:00",
+        plugged: String = "off", horn: String? = null,
     ): List<String> = listOf(
-        ent(lock), ent(hvac), ent("off"), ent(battery), ent("173"), ent(charging), ent("off"),
+        ent(lock), ent(hvac), ent("off"), ent(battery), ent("173"), ent(charging), ent(plugged),
         ent(zone, """{"latitude":34.052231,"longitude":-118.243681}"""), ent(synced), ent(action, changed = actionAt),
-    ) + (10 until 16).map { ent(opens[it] ?: "off") }
+    ) + (10 until 16).map { ent(opens[it] ?: "off") } +
+        // HA's template gives a missing entity "unknown" with no change time; a real never-pressed button has one.
+        (if (horn == null) ent("unknown") else ent(horn, changed = 1_700_000_000_000L))
 
     private val syncedMs = Instant.parse("2026-11-27T14:08:39Z").toEpochMilli()
 
@@ -126,12 +130,45 @@ class CarTest {
 
     @Test fun unlockConfirmStateMachine() {
         val t = 100_000L
-        assertEquals(false to t, Confirm.onUnlockTap(0, t)) // first tap arms
-        assertTrue(Confirm.armed(t, t + 4_999))
-        assertEquals(true to 0L, Confirm.onUnlockTap(t, t + 4_999)) // second tap inside 5 s sends
-        assertFalse(Confirm.armed(t, t + 5_000)) // reverts at 5 s
-        assertEquals(false to t + 6_000, Confirm.onUnlockTap(t, t + 6_000)) // too late: arms again, does not send
+        for (c in listOf(Cmd.UNLOCK, Cmd.ALARM)) {
+            assertEquals(false to t, Confirm.onTap(c, null, 0, t)) // first tap arms
+            assertTrue(Confirm.armed(t, t + 4_999))
+            assertEquals(true to 0L, Confirm.onTap(c, c, t, t + 4_999)) // second tap inside 5 s sends
+            assertFalse(Confirm.armed(t, t + 5_000)) // reverts at 5 s
+            assertEquals(false to t + 6_000, Confirm.onTap(c, c, t, t + 6_000)) // too late: arms again, does not send
+        }
         assertFalse(Confirm.armed(0, t))
+        // An armed Unlock does not let one Alarm tap through, nor the other way round.
+        assertEquals(false to t + 1_000, Confirm.onTap(Cmd.ALARM, Cmd.UNLOCK, t, t + 1_000))
+        assertEquals(false to t + 1_000, Confirm.onTap(Cmd.UNLOCK, Cmd.ALARM, t, t + 1_000))
+        assertEquals(listOf(Cmd.UNLOCK, Cmd.ALARM), Cmd.entries.filter { it.needsConfirm })
+    }
+
+    @Test fun alarmReadyOnlyWhenHaHasTheButton() {
+        assertFalse(Car.parse(reply()).alarmReady) // not in HA yet
+        assertTrue(Car.parse(reply(horn = "unknown")).alarmReady) // exists, never pressed
+        assertTrue(Car.parse(reply(horn = "2026-12-10T18:00:00+00:00")).alarmReady)
+        assertFalse(Car.parse(reply(horn = "unavailable")).alarmReady)
+    }
+
+    @Test fun refusesTapsThatCannotWork() {
+        assertEquals("Charge: no car data yet", Car.refuse(Cmd.CHARGE, null))
+        assertEquals("Not plugged in", Car.refuse(Cmd.CHARGE, Car.parse(reply())))
+        assertEquals("Already charging", Car.refuse(Cmd.CHARGE, Car.parse(reply(plugged = "on", charging = "on"))))
+        assertNull(Car.refuse(Cmd.CHARGE, Car.parse(reply(plugged = "on"))))
+        assertEquals("Alarm not set up in HA yet", Car.refuse(Cmd.ALARM, Car.parse(reply())))
+        assertEquals("Alarm: no car data yet", Car.refuse(Cmd.ALARM, null))
+        assertNull(Car.refuse(Cmd.ALARM, Car.parse(reply(horn = "unknown"))))
+        for (c in listOf(Cmd.LOCK, Cmd.UNLOCK, Cmd.CLIMATE, Cmd.STOP)) assertNull(Car.refuse(c, null))
+    }
+
+    @Test fun chargeAndAlarmProgress() {
+        val now = 10_000_000L
+        val plugged = Car.parse(reply(plugged = "on"))
+        assertEquals("Starting charge…", Car.status(plugged, Car.Last(Cmd.CHARGE, now - 5_000), now).line1)
+        assertEquals("Locked", Car.status(Car.parse(reply(plugged = "on", charging = "on")), Car.Last(Cmd.CHARGE, now - 5_000), now).line1)
+        assertEquals("Alarm…", Car.status(plugged, Car.Last(Cmd.ALARM, now - 29_000), now).line1)
+        assertEquals("Locked", Car.status(plugged, Car.Last(Cmd.ALARM, now - 30_000), now).line1)
     }
 
     @Test fun dedupeIgnoresTheSameCommandWithin15s() {
@@ -171,6 +208,10 @@ class CarTest {
         assertEquals("precondition_now", JSONObject(Cmd.CLIMATE.json).getString("command"))
         assertEquals("/api/services/button/press", Cmd.STOP.path)
         assertEquals("button.my_car_remote_stop", JSONObject(Cmd.STOP.json).getString("entity_id"))
+        assertEquals("/api/services/switch/turn_on", Cmd.CHARGE.path)
+        assertEquals("switch.my_car_charging", JSONObject(Cmd.CHARGE.json).getString("entity_id"))
+        assertEquals("/api/services/button/press", Cmd.ALARM.path)
+        assertEquals("button.my_car_horn_and_lights", JSONObject(Cmd.ALARM.json).getString("entity_id"))
         for (c in Cmd.entries) assertFalse(c.path + c.json, (c.path + c.json).contains("wake"))
     }
 

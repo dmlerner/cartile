@@ -10,14 +10,14 @@ LAN-first then Nabu Casa, `PerfLog`, `TapStore` + `SendWorker`, Robolectric `Lay
       70% · 173 mi ⚡            battery, range, ⚡ if charging
        Home · 3h ago             Home / Away / zone name, and the age of HA's data
         Door open                amber, only when a door / trunk / hood is open (a send error replaces the last two lines)
-   [  Lock  ] [ Unlock ]         Unlock first turns amber "Tap again" for 5 s; the second tap sends
-   [ Climate ] [ Stop  ]         Climate is teal while the car's HVAC is running
+  [ Lock ] [ Unlock ] [ Alarm ]  Unlock and Alarm first turn amber "Tap again" for 5 s; the second tap sends
+ [ Climate ] [ Stop ] [ Charge ] Climate teal while the HVAC runs; Charge green while charging, dim label if unplugged
        [  Locate  ]              opens Google Maps with a pin on the car
 ```
 
 Screenshots (drawn by the real tile renderer under Robolectric, 240 dp): `docs/tile.png`; regenerate all with
 `./gradlew :app:testDebugUnitTest --tests '*LayoutRenderTest*'` -> `app/build/render/*.png` (locked_home,
-unlocked_away_door, climate_on, unlock_confirm, send_error, locking, no_data, large_text, small_192, taps). The test also
+unlocked_away_door, climate_on, unlock_confirm, alarm_confirm, charging, unplugged_no_horn, send_error, locking, no_data, large_text, small_192, taps). The test also
 taps every button through the renderer's hit-testing. Robolectric draws no rounded corners; on the watch they are pills.
 
 ## HA contract (live, not changed here)
@@ -28,6 +28,15 @@ taps every button through the renderer's hit-testing. Robolectric draws no round
   temperature, refuses if the car is on or already conditioning, debounces double taps, and notifies the outcome on the
   Pixel 8 (which mirrors to the watch). The tile only fires the event.
 - **Stop climate:** `POST /api/services/button/press`, `{"entity_id":"button.my_car_remote_stop"}`.
+- **Charge now** (2026-12-10, todo zgyr): `POST /api/services/switch/turn_on`, `{"entity_id":"switch.my_car_charging"}`
+  (the integration's `start_charge`, Carmaker `evc/charge/start`; starts charging now, ahead of a schedule). HA makes that
+  switch unavailable while the car is unplugged, so the tile refuses the tap ("Not plugged in", "Already charging")
+  without sending anything.
+- **Alarm** (horn and lights, 2026-12-10, todo zgyr): `POST /api/services/button/press`,
+  `{"entity_id":"button.my_car_horn_and_lights"}`. **That button does not exist in HA yet**: the `ha_ev_integration`
+  integration has no horn / lights command. Adding it is HA-side work, queued as its own task (see the task notes on
+  zgyr). Until the button exists the label is dimmed and a tap only says "Alarm not set up in HA yet". The read asks
+  for the button and treats it as present when HA has a `last_changed` for it (a missing entity has none).
 - **Read:** one `POST /api/template` (`HaClient.getStates`, `Car.wanted`): the lock; `binary_sensor.my_car_` hvac,
   engine, charging, plugged_in, door_front_left / right, door_rear_left / right, trunk, hood; `sensor.my_car_`
   ev_battery, range_total, last_synced_from_cloud, api_action_in_progress; `device_tracker.my_car_location`
@@ -61,18 +70,19 @@ taps every button through the renderer's hit-testing. Robolectric draws no round
 - **Re-reads** 3, 10, 30 and 60 s after a send (`Reread.AFTER_SEND_MS`; car commands take 10-60 s to show), on tile enter
   if the last read is over 1 minute old, every 10 minutes (`freshnessIntervalMillis`), and when the status area (or any
   gap) is tapped.
-- **Unlock confirmation** (`Confirm`): first tap arms for 5 s (button is amber "Tap again", a redraw is scheduled at
-  5 s to revert it); a second tap inside 5 s sends. Tapping Lock / Climate / Stop disarms. Lock, Climate, Stop send on
+- **Unlock / Alarm confirmation** (`Confirm`, `Cmd.needsConfirm`): first tap arms that button for 5 s (amber "Tap
+  again", a redraw is scheduled at 5 s to revert it); a second tap on the same button inside 5 s sends. Tapping any
+  other button disarms. Lock, Climate, Stop, Charge send on
   one tap.
 - **Locate** is a `LaunchAction` to `LocateActivity` with lat / lng / zone from the last read. It opens
   `geo:<lat>,<lng>?q=<lat>,<lng>(Car)` in Google Maps (pin, no navigation); if Maps can't take it, or there is no
   position yet, it shows the coordinates and zone as text.
-- `HaClient`: LAN URL first, then Nabu Casa, last-good first. Perf log `PerfLog.kt` (same as lightstile):
+- `HaClient`: LAN URL first, then Nabu Casa, last-good first. Perf log `PerfLog.kt` (shared, `../common`):
   `/sdcard/Android/data/com.cartile/files/perf/`; read with `../volume-complication/tools/perf.py`.
 
 ## Token
 
-A dedicated HA long-lived token **"cartile (Pixel Watch tile)"** (10 years), made 2026-11-27 with `tools/mktoken.py`
+A dedicated HA long-lived token **"cartile (Pixel Watch tile)"** (10 years), made 2026-11-27 with `../common/tools/mktoken.py`
 (venv with aiohttp). It lives at `~/.config/cartile/ha_token` (600), is baked into the APK at build time (`BuildConfig`)
 and is never committed. Revoke it in HA: Profile -> Security -> Long-lived access tokens. Overrides in
 `local.properties` (not committed): `ha.tokenFile`, `ha.urls`.
@@ -92,7 +102,9 @@ tile carousel -> **+** -> **Car**; over adb on the **first install only**:
 
 ## Decisions
 
-- Rows of two pills and one Locate pill, a fixed 4-line status block (the 4th line, "Door open", is always reserved so the
+- Rows of three pills (Lock / Unlock / Alarm, then Climate / Stop / Charge; 70 and 66 dp wide, 14 sp labels, the
+  second row narrower because the round screen is) and one Locate pill. Alarm sits with the security buttons, Charge
+  with the energy ones. Alarm's "Alarm…" shows for 30 s (nothing in HA reports horn state). a fixed 4-line status block (the 4th line, "Door open", is always reserved so the
   buttons never move). The icon zone (top ~36 dp) is an estimate; check on the watch.
 - A send error replaces the place / age and door lines (two lines, amber), like lightstile's status line.
 - The prediction ("Starting…") for Climate can outlive a refusal by AppDaemon (car on): at most 65 s; the notification says why.
@@ -105,9 +117,6 @@ tile carousel -> **+** -> **Car**; over adb on the **first install only**:
   That 405 follows every remote command: it also followed the 2026-11-21 Cool-the-car and lock commands, and those
   worked (HVAC came on, the lock state went to locked). So the command path works and the poll is just broken. It only
   leaves `api_action_in_progress` stuck, and the tile ignores that after 3 minutes.
-- **Installed:** only on the old 41 mm watch (WATCHSERIAL0), which was the one on adb. Its carousel copies the 45 mm's
-  (`~/.claude/skills/connect-watch/sync_old_watch.sh`), so the Car tile isn't shown there until the 45 mm has it. Car is
-  now in that script's APK list and `tiles.conf`. **CAR-lmxs09** does the first install on the 45 mm, through the shared
-  watch-adb-deploy job, the next time the 45 mm is on adb.
+- **Installed:** on the 45 mm (0.1.0, CAR-lmxs09, 2026-11-27; screenshot `docs/tile-watch.png`).
 - **Alternative with no custom app:** the Home Assistant Wear OS app's Shortcuts tile can toggle `lock.my_car_door_lock`
   and run `script.cool_the_car`. But it has no status line and no unlock confirm, so this custom tile is the main route.

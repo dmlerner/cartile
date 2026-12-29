@@ -1,12 +1,13 @@
 package com.cartile
 
+import com.wearcommon.*
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.time.Instant
 
 /**
- * The four things the tile can do to the car. Each is exactly one HA request ([path] + [json]); see README.md for
+ * The six things the tile can do to the car. Each is exactly one HA request ([path] + [json]); see README.md for
  * why nothing here may ever be sent twice. NEVER add the "request wake up" button: it drains the 12 V battery.
  */
 enum class Cmd(val id: String, val label: String, val verb: String, val path: String, val json: String) {
@@ -14,7 +15,11 @@ enum class Cmd(val id: String, val label: String, val verb: String, val path: St
     UNLOCK("unlock", "Unlock", "Unlocking…", "/api/services/lock/unlock", """{"entity_id":"${Car.LOCK}"}"""),
     /** AppDaemon (`car_climate/smart_cabin.py`) picks cool or warm, refuses if the car is on, and notifies the outcome. */
     CLIMATE("climate", "Climate", "Starting…", "/api/events/car_cabin_command", """{"command":"precondition_now"}"""),
-    STOP("stop", "Stop", "Stopping…", "/api/services/button/press", """{"entity_id":"${Car.STOP}"}""");
+    STOP("stop", "Stop", "Stopping…", "/api/services/button/press", """{"entity_id":"${Car.STOP}"}"""),
+    /** Starts charging now (overrides a charging schedule). HA's switch only exists while the car is plugged in. */
+    CHARGE("charge", "Charge", "Starting charge…", "/api/services/switch/turn_on", """{"entity_id":"${Car.CHARGE}"}"""),
+    /** Horn and lights. Needs tap-again like Unlock; sent only when HA has the button ([CarState.alarmReady]). */
+    ALARM("alarm", "Alarm", "Alarm…", "/api/services/button/press", """{"entity_id":"${Car.ALARM}"}""");
 
     /** Whether [s] already shows what this command is for. */
     fun reached(s: CarState): Boolean = when (this) {
@@ -22,7 +27,15 @@ enum class Cmd(val id: String, val label: String, val verb: String, val path: St
         UNLOCK -> s.locked == false
         CLIMATE -> s.hvac
         STOP -> !s.hvac
+        CHARGE -> s.charging
+        ALARM -> false // nothing in HA shows it: drawn as in progress for [pendingMs]
     }
+
+    /** How long a tap is drawn as in progress while HA does not show [reached]. */
+    val pendingMs: Long get() = if (this == ALARM) Car.ALARM_PENDING_MS else Car.PENDING_MS
+
+    /** Unlock and Alarm need a second tap within [Confirm.WINDOW_MS]. */
+    val needsConfirm: Boolean get() = this == UNLOCK || this == ALARM
 
     companion object {
         fun byId(id: String): Cmd? = entries.firstOrNull { it.id == id }
@@ -48,6 +61,8 @@ data class CarState(
     /** What `api_action_in_progress` says is running (lock, unlock, ...), or null when idle or stale ([Car.STALE_ACTION_MS]). */
     val action: String?,
     val open: List<String>,
+    /** HA has the horn-and-lights button ([Car.ALARM]); until it does, Alarm sends nothing. */
+    val alarmReady: Boolean = false,
 ) {
     val somethingOpen get() = open.isNotEmpty()
 }
@@ -55,6 +70,9 @@ data class CarState(
 object Car {
     const val LOCK = "lock.my_car_door_lock"
     const val STOP = "button.my_car_remote_stop"
+    const val CHARGE = "switch.my_car_charging"
+    /** Not in HA yet (2026-12-10): the integration has no horn / lights command. Added on the HA side, todo zgyr. */
+    const val ALARM = "button.my_car_horn_and_lights"
     private const val P = "my_car_"
     private val OPENINGS = listOf("door_front_left", "door_front_right", "door_rear_left", "door_rear_right", "trunk", "hood")
 
@@ -70,13 +88,15 @@ object Car {
         Want("device_tracker.${P}location", listOf("latitude", "longitude")),
         Want("sensor.${P}last_synced_from_cloud"),
         Want("sensor.${P}api_action_in_progress"),
-    ) + OPENINGS.map { Want("binary_sensor.$P$it") }
+    ) + OPENINGS.map { Want("binary_sensor.$P$it") } + Want(ALARM)
+
+    private const val N = 10 + 6 + 1
 
     /** [json] is [HaClient.getStates]' result for [wanted]. */
     @Throws(JSONException::class)
     fun parse(json: List<String>, now: Long = System.currentTimeMillis()): CarState {
         val o = json.map { JSONObject(it) }
-        if (o.size != 10 + OPENINGS.size) throw JSONException("expected ${10 + OPENINGS.size} entities, got ${o.size}")
+        if (o.size != N) throw JSONException("expected $N entities, got ${o.size}")
         fun st(i: Int) = o[i].optString("state", "unknown")
         fun on(i: Int) = st(i) == "on"
         fun num(i: Int) = st(i).toDoubleOrNull()?.toInt()
@@ -89,6 +109,8 @@ object Car {
             syncedAt = runCatching { Instant.parse(st(8)).toEpochMilli() }.getOrNull(),
             action = action(st(9), o[9].optDouble("changed").takeIf { !it.isNaN() }?.let { (it * 1000).toLong() }, now),
             open = OPENINGS.indices.filter { on(10 + it) }.map { OPENINGS[it].replace("door_", "door ").replace("_", " ") },
+            // A missing entity reads as "unknown" like a never-pressed button; only a real one has a change time.
+            alarmReady = !o[N - 1].isNull("changed") && st(N - 1) != "unavailable",
         )
     }
 
@@ -107,6 +129,25 @@ object Car {
         "start_climate" -> "Starting climate…"
         "stop_climate" -> "Stopping…"
         else -> "Working…"
+    }
+
+    /**
+     * Why a tap on [cmd] must not be sent with the car as [s] last read (null: send). Charge needs the car plugged in
+     * and not charging yet; Alarm needs HA's horn button. Saves a capped remote command that could not work.
+     */
+    fun refuse(cmd: Cmd, s: CarState?): String? = when (cmd) {
+        Cmd.CHARGE -> when {
+            s == null -> "Charge: no car data yet"
+            s.charging -> "Already charging"
+            !s.plugged -> "Not plugged in"
+            else -> null
+        }
+        Cmd.ALARM -> when {
+            s == null -> "Alarm: no car data yet"
+            !s.alarmReady -> "Alarm not set up in HA yet"
+            else -> null
+        }
+        else -> null
     }
 
     /** "Home", "Away", or the zone's name capitalised. */
@@ -142,12 +183,15 @@ object Car {
     /** How long a tapped command is shown as in progress while HA does not show it yet. */
     const val PENDING_MS = 65_000L
 
+    /** Alarm has no state in HA to end its "Alarm…"; the horn and lights run about this long. */
+    const val ALARM_PENDING_MS = 30_000L
+
     /**
      * What to show for [s] (null: never read) with [last], the latest tapped command, drawn as in progress until HA
      * shows its result or [PENDING_MS] have passed.
      */
     fun status(s: CarState?, last: Last?, now: Long): Status {
-        val pending = last?.takeIf { now - it.at < PENDING_MS && (s == null || !it.cmd.reached(s)) }
+        val pending = last?.takeIf { now - it.at < it.cmd.pendingMs && (s == null || !it.cmd.reached(s)) }
         if (s == null) return Status(pending?.cmd?.verb ?: "--", if (pending != null) Tone.PENDING else Tone.NONE, "", "", null, false)
         val (l1, tone) = when {
             pending != null -> pending.cmd.verb to Tone.PENDING
@@ -172,15 +216,21 @@ data class Tap(val seq: Long, val cmd: Cmd, val at: Long) {
     fun label() = cmd.label
 }
 
-/** The unlock confirmation: Unlock arms for [WINDOW_MS]; a second tap inside it sends. Pure, so it is unit tested. */
+/**
+ * The tap-again confirmation for Unlock and Alarm ([Cmd.needsConfirm]): the first tap arms that command for
+ * [WINDOW_MS]; a second tap on the same command inside it sends. Pure, so it is unit tested.
+ */
 object Confirm {
     const val WINDOW_MS = 5_000L
 
     fun armed(armedAt: Long, now: Long) = armedAt > 0 && now - armedAt in 0 until WINDOW_MS
 
-    /** An Unlock tap at [now] with the arm time [armedAt] (0 = not armed): send now, or arm. Returns (send, new armedAt). */
-    fun onUnlockTap(armedAt: Long, now: Long): Pair<Boolean, Long> =
-        if (armed(armedAt, now)) true to 0L else false to now
+    /**
+     * A tap on [cmd] at [now], with [armedCmd] armed at [armedAt] (0 = nothing armed): send now, or arm [cmd].
+     * Returns (send, new armedAt); arming one command disarms the other.
+     */
+    fun onTap(cmd: Cmd, armedCmd: Cmd?, armedAt: Long, now: Long): Pair<Boolean, Long> =
+        if (armedCmd == cmd && armed(armedAt, now)) true to 0L else false to now
 }
 
 /** A repeat of the same command within [WINDOW_MS] is ignored: the carmaker cloud has a daily cap on remote commands. */

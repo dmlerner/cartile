@@ -19,13 +19,14 @@ import androidx.wear.protolayout.ModifiersBuilders
  * draws the app icon there.
  *
  *   status: line 1 (Locked / Unlocked / Locking…), battery + range (⚡), place + data age, "Door open" / error
- *   [ Lock ] [ Unlock ]
- *   [ Climate ] [ Stop ]
+ *   [ Lock ] [ Unlock ] [ Alarm ]      Unlock and Alarm turn amber "Tap again" on the first tap
+ *   [ Climate ] [ Stop ] [ Charge ]    Climate teal while the HVAC runs, Charge green while charging
  *   [  Locate  ]          (opens Google Maps via [LocateActivity])
+ * Charge's label is dimmed while the car is unplugged and Alarm's while HA has no horn button: a tap only explains why.
  */
 object CarLayout {
     fun build(
-        state: CarState?, last: Car.Last?, unlockArmed: Boolean, error: String?, now: Long, screenDp: Int, fontScale: Float = 1f,
+        state: CarState?, last: Car.Last?, armed: Cmd?, error: String?, now: Long, screenDp: Int, fontScale: Float = 1f,
     ): LayoutElementBuilders.LayoutElement {
         val k = (screenDp / 240f).coerceIn(0.7f, 1.3f)
         val st = Car.status(state, last, now)
@@ -56,23 +57,35 @@ object CarLayout {
             status.addContent(line(st.warn ?: "", AMBER, 14f, 17f, bold = true))
         }
 
+        // Three per row; the second row is narrower because the round screen is, lower down.
         val bw = 100f * k
+        val w1 = ROW1_W * k
+        val w2 = ROW2_W * k
         val bh = 33f * k
         val gap = 4f * k
-        val unlock = if (unlockArmed) button(Cmd.UNLOCK, "Tap again", bw, bh, AMBER, BLACK, "Confirm unlock")
-        else button(Cmd.UNLOCK, "Unlock", bw, bh, BUTTON, WHITE, "Unlock")
-        val climate = button(Cmd.CLIMATE, "Climate", bw, bh, if (st.climateOn) CLIMATE_ON else BUTTON, WHITE, if (st.climateOn) "Climate, running" else "Climate")
-        fun row(a: LayoutElementBuilders.LayoutElement, b: LayoutElementBuilders.LayoutElement) = Row.Builder()
-            .addContent(a).addContent(spacer(gap, 1f)).addContent(b).build()
+        fun confirmable(cmd: Cmd, w: Float, fg: Int, desc: String) =
+            if (armed == cmd) button(cmd, "Tap again", w, bh, AMBER, BLACK, "Confirm ${desc.lowercase()}", 13f)
+            else button(cmd, cmd.label, w, bh, BUTTON, fg, desc, LABEL3)
+        val unlock = confirmable(Cmd.UNLOCK, w1, WHITE, "Unlock")
+        val alarm = confirmable(Cmd.ALARM, w1, if (state != null && !state.alarmReady) OFF else WHITE, "Alarm, horn and lights")
+        val climate = button(Cmd.CLIMATE, "Climate", w2, bh, if (st.climateOn) CLIMATE_ON else BUTTON, WHITE, if (st.climateOn) "Climate, running" else "Climate", LABEL3)
+        val charging = state?.charging == true
+        val charge = button(
+            Cmd.CHARGE, "Charge", w2, bh, if (charging) CHARGE_ON else BUTTON, if (state != null && !state.plugged) OFF else WHITE,
+            if (charging) "Charging" else "Charge now", LABEL3,
+        )
+        fun row(vararg e: LayoutElementBuilders.LayoutElement) = Row.Builder().apply {
+            e.forEachIndexed { i, x -> if (i > 0) addContent(spacer(gap, 1f)); addContent(x) }
+        }.build()
 
         val content = Column.Builder()
             .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
             .addContent(spacer(1f, TOP_DP * k))
             .addContent(status.build())
             .addContent(spacer(1f, 2f * k))
-            .addContent(row(button(Cmd.LOCK, "Lock", bw, bh, BUTTON, WHITE, "Lock"), unlock))
+            .addContent(row(button(Cmd.LOCK, "Lock", w1, bh, BUTTON, WHITE, "Lock", LABEL3), unlock, alarm))
             .addContent(spacer(1f, gap))
-            .addContent(row(climate, button(Cmd.STOP, "Stop", bw, bh, BUTTON, WHITE, "Stop climate")))
+            .addContent(row(climate, button(Cmd.STOP, "Stop", w2, bh, BUTTON, WHITE, "Stop climate", LABEL3), charge))
             .addContent(spacer(1f, gap))
             .addContent(locate(state, 2 * bw * 0.6f, bh))
             .build()
@@ -92,7 +105,7 @@ object CarLayout {
         .setOnClick(ActionBuilders.LoadAction.Builder().build())
         .build()
 
-    private fun pill(bg: Int, w: Float, h: Float, click: ModifiersBuilders.Clickable, desc: String, label: String, fg: Int) = Box.Builder()
+    private fun pill(bg: Int, w: Float, h: Float, click: ModifiersBuilders.Clickable, desc: String, label: String, fg: Int, size: Float = 16f) = Box.Builder()
         .setWidth(dp(w)).setHeight(dp(h))
         .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
         .setVerticalAlignment(LayoutElementBuilders.VERTICAL_ALIGN_CENTER)
@@ -106,11 +119,11 @@ object CarLayout {
                 .setSemantics(ModifiersBuilders.Semantics.Builder().setContentDescription(desc).build())
                 .build(),
         )
-        .addContent(text(label, 16f * (h / 33f), fg, bold = true))
+        .addContent(text(label, size * (h / 33f), fg, bold = true))
         .build()
 
-    private fun button(cmd: Cmd, label: String, w: Float, h: Float, bg: Int, fg: Int, desc: String) =
-        pill(bg, w, h, load(CarTileService.Click.id(cmd)), desc, label, fg)
+    private fun button(cmd: Cmd, label: String, w: Float, h: Float, bg: Int, fg: Int, desc: String, size: Float = 16f) =
+        pill(bg, w, h, load(CarTileService.Click.id(cmd)), desc, label, fg, size)
 
     /** Opens the car on the map: a launch action, not a tile click, so the tile does not wake for it. */
     private fun locate(state: CarState?, w: Float, h: Float): LayoutElementBuilders.LayoutElement {
@@ -142,6 +155,11 @@ object CarLayout {
     /** Free at the top for the app icon the tile carousel draws. */
     const val TOP_DP = 36f
 
+    /** Button widths (dp at 240 dp) of the Lock / Unlock / Alarm and Climate / Stop / Charge rows, and their label size. */
+    const val ROW1_W = 70f
+    const val ROW2_W = 66f
+    const val LABEL3 = 14f
+
     const val WHITE = 0xFFFFFFFF.toInt()
     const val BLACK = 0xFF000000.toInt()
     const val DIM = 0xFFB0B0B0.toInt()
@@ -150,4 +168,7 @@ object CarLayout {
     const val PENDING = 0xFF90CAF9.toInt()
     const val BUTTON = 0xFF333B44.toInt()
     const val CLIMATE_ON = 0xFF0B6E8A.toInt()
+    const val CHARGE_ON = 0xFF2E7D32.toInt()
+    /** The label of a button whose tap can't work right now (Charge unplugged, Alarm not in HA). */
+    const val OFF = 0xFF6E6E6E.toInt()
 }
