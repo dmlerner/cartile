@@ -77,12 +77,12 @@ taps every button through the renderer's hit-testing. Robolectric draws no round
 - **Locate** is a `LaunchAction` to `LocateActivity` with lat / lng / zone from the last read. It opens
   `geo:<lat>,<lng>?q=<lat>,<lng>(Car)` in Google Maps (pin, no navigation); if Maps can't take it, or there is no
   position yet, it shows the coordinates and zone as text.
-- `HaClient`: LAN URL first, then Nabu Casa, last-good first. Perf log `PerfLog.kt` (shared, `../common`):
+- `HaClient`: LAN URL first, then Nabu Casa, last-good first. Perf log `PerfLog.kt` (shared, `common`):
   `/sdcard/Android/data/com.cartile/files/perf/`; read with `../volume-complication/tools/perf.py`.
 
 ## Token
 
-A dedicated HA long-lived token **"cartile (Pixel Watch tile)"** (10 years), made 2026-11-27 with `../common/tools/mktoken.py`
+A dedicated HA long-lived token **"cartile (Pixel Watch tile)"** (10 years), made 2026-11-27 with `common/tools/mktoken.py`
 (venv with aiohttp). It lives at `~/.config/cartile/ha_token` (600), is baked into the APK at build time (`BuildConfig`)
 and is never committed. Revoke it in HA: Profile -> Security -> Long-lived access tokens. Overrides in
 `local.properties` (not committed): `ha.tokenFile`, `ha.urls`.
